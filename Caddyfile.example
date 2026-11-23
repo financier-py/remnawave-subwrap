@@ -1,0 +1,13 @@
+# subwrap first; if it is down, straight to the subscription page, so people keep getting their subscription.
+sub.example.com {
+	handle /api/sub/* {
+		reverse_proxy remnawave:3000
+	}
+	handle {
+		reverse_proxy subwrap:8080 remnawave-subscription-page:3010 {
+			lb_policy first
+			lb_try_duration 3s
+			fail_duration 30s
+		}
+	}
+}
