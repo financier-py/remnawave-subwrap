@@ -317,13 +317,13 @@ def by_day(st, mult):
 
 
 def status(now):
-    """Optional status.json: {"updated": iso, "alerts": [str], "stale_auto": [username]}. A file older than
+    """Optional status.json: {"updated": iso, "alerts": [str], "refresh_subscription": [username]}. A file older than
     20 minutes is ignored: whatever writes it has stopped, so say nothing rather than something stale."""
     try:
         s = json.load(open(STATUS_FILE))
         if now - dt.datetime.fromisoformat(s["updated"]) > dt.timedelta(minutes=20):
             return [], set()
-        return [a for a in s.get("alerts", []) if isinstance(a, str)][:3], set(s.get("stale_auto") or [])
+        return [a for a in s.get("alerts", []) if isinstance(a, str)][:3], set(s.get("refresh_subscription") or [])
     except (OSError, ValueError, KeyError):
         return [], set()
 
