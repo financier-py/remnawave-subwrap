@@ -1,0 +1,29 @@
+# subwrap first; if it is down, straight to the subscription page, so people keep getting their subscription.
+upstream subscription {
+    server subwrap:8080 max_fails=1 fail_timeout=30s;
+    server remnawave-subscription-page:3010 backup;
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name sub.example.com;
+    ssl_certificate     /etc/letsencrypt/live/sub.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/sub.example.com/privkey.pem;
+
+    location /api/sub/ {
+        proxy_pass http://remnawave:3000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location / {
+        proxy_pass http://subscription;
+        proxy_connect_timeout 3s;
+        proxy_next_upstream error timeout;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
