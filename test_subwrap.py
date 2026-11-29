@@ -84,7 +84,8 @@ def main():
     assert S.hint("x", "Happ/2.1.0/Windows/26091", set(), L) == "⬆️ Обнови Happ"
     assert S.hint("x", "Happ/6.4.0/ios/1", set(), L) is None
     assert S.hint("x", "koala-clash/1.5.0", set(), L) == "⬆️ Обнови Koala"
-    assert S.hint("x", "INCY/3.9.9/android", set(), L) is None               # INCY tip is off by default
+    S.INCY_TIP = False                                                       # whatever INCY_TIP the env has
+    assert S.hint("x", "INCY/3.9.9/android", set(), L) is None
     S.INCY_TIP = True
     assert S.hint("x", "INCY/3.9.9/android", set(), L) == "💡 Лучше поставить Happ"
     S.INCY_TIP = False
