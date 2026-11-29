@@ -1,19 +1,21 @@
 """Latest app versions from the App Store, GitHub releases and INCY's release manifest.
 
-A version counts only after GRACE_DAYS, since stores roll updates out gradually. Lookups run in a background
+A version counts only after VERSION_GRACE_DAYS, since stores roll updates out gradually. Lookups run in a background
 thread and are cached for CACHE_HOURS, so a slow GitHub never delays a subscription. A failed lookup keeps the
 previous answer and is retried after RETRY_MINUTES.
 
-To add an app, add a row to SOURCES and a pattern to subwrap.APPS.
+To add an app, add a row to SOURCES and a pattern to apps.APPS.
 """
 import datetime as dt
 import json
-import os
+import logging
 import threading
 import time
 import urllib.request
 
-GRACE_DAYS = int(os.environ.get("VERSION_GRACE_DAYS", "3"))
+from . import config
+
+log = logging.getLogger("subwrap")
 CACHE_HOURS = 6
 RETRY_MINUTES = 10
 UA = "remnawave-subwrap"
@@ -60,26 +62,26 @@ def _when(iso):
 def appstore(app_id, now):
     """The App Store only shows the current version."""
     r = (_get(f"https://itunes.apple.com/lookup?id={app_id}&country=us").get("results") or [{}])[0]
-    if r.get("version") and now - _when(r["currentVersionReleaseDate"]) >= dt.timedelta(days=GRACE_DAYS):
+    if r.get("version") and now - _when(r["currentVersionReleaseDate"]) >= dt.timedelta(days=config.GRACE_DAYS):
         return parse(r["version"])
     return None
 
 
 def github(repo, now):
-    """Newest release that isn't a draft or a pre-release and is at least GRACE_DAYS old."""
+    """Newest release that isn't a draft or a pre-release and is at least VERSION_GRACE_DAYS old."""
     for rel in _get(f"https://api.github.com/repos/{repo}/releases?per_page=20"):
         if rel.get("draft") or rel.get("prerelease") or not rel.get("published_at"):
             continue
-        if now - _when(rel["published_at"]) >= dt.timedelta(days=GRACE_DAYS) and parse(rel.get("tag_name") or ""):
+        if now - _when(rel["published_at"]) >= dt.timedelta(days=config.GRACE_DAYS) and parse(rel.get("tag_name") or ""):
             return parse(rel["tag_name"])
     return None
 
 
 def manifest(repo, key, now):
     """INCY keeps versions in RELEASE.json, which also changes for other reasons (download links), so read it
-    at the newest commit that is at least GRACE_DAYS old."""
+    at the newest commit that is at least VERSION_GRACE_DAYS old."""
     for commit in _get(f"https://api.github.com/repos/{repo}/commits?path=RELEASE.json&per_page=20"):
-        if now - _when(commit["commit"]["committer"]["date"]) >= dt.timedelta(days=GRACE_DAYS):
+        if now - _when(commit["commit"]["committer"]["date"]) >= dt.timedelta(days=config.GRACE_DAYS):
             raw = _get(f"https://raw.githubusercontent.com/{repo}/{commit['sha']}/RELEASE.json")
             return parse((raw.get(key) or {}).get("version") or "")
     return None
@@ -93,11 +95,11 @@ def fetch(source, now):
 _cache, _lock, _busy = {}, threading.Lock(), set()   # source -> (good until, version or None)
 
 
-def _refresh(source, log, now):
+def _refresh(source, now):
     try:
         version, ttl = fetch(source, now or dt.datetime.now(dt.UTC)), CACHE_HOURS * 3600
     except Exception as e:  # noqa: BLE001
-        log(f"versions {source[1]}: {type(e).__name__}: {e}")
+        log.warning(f"versions {source[1]}: {type(e).__name__}: {e}")
         version, ttl = None, RETRY_MINUTES * 60
     with _lock:
         if version is None and source in _cache:
@@ -106,7 +108,7 @@ def _refresh(source, log, now):
         _busy.discard(source)
 
 
-def latest(app, platform, log=print, now=None, wait=False):
+def latest(app, platform, now=None, wait=False):
     """Latest known version, or None. Never waits for the network unless wait=True: a missing or old entry
     starts a lookup in the background and the caller gets what is cached now."""
     source = SOURCES.get((app, platform))
@@ -120,7 +122,7 @@ def latest(app, platform, log=print, now=None, wait=False):
             _busy.add(source)
     if start:
         if wait:
-            _refresh(source, log, now)
+            _refresh(source, now)
             return _cache[source][1]
-        threading.Thread(target=_refresh, args=(source, log, now), daemon=True).start()
+        threading.Thread(target=_refresh, args=(source, now), daemon=True).start()
     return hit[1] if hit else None

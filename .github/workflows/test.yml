@@ -17,5 +17,5 @@ jobs:
           python-version: "3.12"
       - run: pip install ruff==0.17.6
       - run: ruff check .
-      - run: python test_subwrap.py
-      - run: python test_http.py
+      - run: python -m tests.test_subwrap
+      - run: python -m tests.test_http

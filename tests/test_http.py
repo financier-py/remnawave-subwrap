@@ -1,26 +1,25 @@
-"""The proxy against a fake panel and a fake subscription page: python3 test_http.py"""
+"""The proxy against a fake panel and a fake subscription page: python -m tests.test_http"""
 import datetime as dt
 import http.client
 import http.server
 import json
+import logging
 import socket
 import tempfile
 import threading
 import time
 
-import page as P
-import subwrap as S
-import versions as V
+from subwrap import config, page, panel, proxy, text, versions
 
 USER = {"uuid": "u1", "username": "alice", "shortUuid": "alice123", "expireAt": None, "hwidDeviceLimit": 3,
         "userTraffic": {"firstConnectedAt": "2026-04-15T10:00:00Z", "lifetimeUsedTrafficBytes": 5 * 2**30}}
-panel = {"fail": False, "hits": []}
+fake = {"fail": False, "hits": []}
 upstream = {"hits": []}
 
 
 class Panel(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        panel["hits"].append(self.path)
+        fake["hits"].append(self.path)
         answers = {"/api/users/by-short-uuid/alice123": USER, "/api/nodes": [{"uuid": "n1", "consumptionMultiplier": 0}],
                    "/api/subscription-settings": {"profileTitle": "Test VPN"},
                    "/api/hwid/devices/u1": {"devices": [{"deviceModel": "Pixel", "userAgent": "Happ/4.11.2/Android/1"}]}}
@@ -28,7 +27,7 @@ class Panel(http.server.BaseHTTPRequestHandler):
         body = answers.get(path)
         if path.startswith("/api/bandwidth-stats/"):
             body = {"categories": [], "series": []}
-        status = 500 if panel["fail"] else 200 if body is not None else 404
+        status = 500 if fake["fail"] else 200 if body is not None else 404
         data = json.dumps({"response": body}).encode()
         self.send_response(status)
         self.send_header("Content-Length", str(len(data)))
@@ -82,21 +81,23 @@ def raw(addr, data):
 
 
 def main():
-    S.PANEL, S.UPSTREAM = serve(Panel), serve(Upstream)
+    config.PANEL, config.UPSTREAM = serve(Panel), serve(Upstream)
     with tempfile.NamedTemporaryFile("w", suffix=".token", delete=False) as f:
         f.write("test-token\n")
-    S.TOKEN_FILE = f.name
+    config.TOKEN_FILE = f.name
     logged = []
-    S.log = logged.append
-    real_latest, V.latest = V.latest, lambda *a, **k: None
-    sub = serve(S.Handler)
+    handler = logging.Handler()
+    handler.emit = lambda record: logged.append(record.getMessage())
+    logging.getLogger("subwrap").addHandler(handler)
+    real_latest, versions.latest = versions.latest, lambda *a, **k: None
+    sub = serve(proxy.Handler)
 
     status, headers, body = request(sub, "GET", "/alice123", {"User-Agent": "Happ/4.11.2/Android/1"})
     assert status == 200 and body == b"vless://ok" and "announce" in headers, logged
 
     # the page in a browser gets the block and must not be cached anywhere
     status, headers, body = request(sub, "GET", "/alice123", {"Accept": "text/html"})
-    assert b'<body class="x"><style>' in body and b"fn-me" in body
+    assert b'<body class="x"><style>' in body and b'id="fn-me-data"' in body
     assert headers["cache-control"] == "no-store" and "etag" not in headers
 
     # HEAD of the personal page is the personal page, not a request upstream
@@ -109,18 +110,18 @@ def main():
     assert b" 501 " in raw(sub, b"POST /alice123 HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
 
     # a failing panel: the subscription still works, and links don't end up in the log
-    S._cache.clear()
-    panel["fail"] = True
+    panel.users.clear()
+    fake["fail"] = True
     status, headers, body = request(sub, "GET", "/bob4567", {})
     assert status == 200 and body == b"vless://ok" and "announce" not in headers
     assert logged and not any("bob4567" in line for line in logged), logged
-    panel["fail"] = False
+    fake["fail"] = False
 
     # caches stay bounded however many made-up links come in
-    S.CACHE_MAX = 50
+    config.CACHE_MAX = 50
     for i in range(200):
-        S.panel_user(f"nope{i:04d}")
-    assert len(S._cache) <= 50
+        panel.user(f"nope{i:04d}")
+    assert len(panel.users) <= 50
 
     # a failed refresh keeps the last good value; a 0 multiplier stays 0
     calls = iter([{"n1": 0}, RuntimeError("down")])
@@ -130,26 +131,26 @@ def main():
         if isinstance(v, Exception):
             raise v
         return v
-    get = S._every(0, fetch, {})
+    get = panel._every(0, fetch, {})
     assert get() == {"n1": 0} and get() == {"n1": 0}
-    assert S._multipliers() == {"n1": 0}
+    assert panel._multipliers() == {"n1": 0}
 
     # version lookups never block a response
     def slow(source, now):
         time.sleep(2)
         return (9, 9, 9)
-    V.fetch, V.latest = slow, real_latest
+    versions.fetch, versions.latest = slow, real_latest
     t = time.monotonic()
-    assert V.latest("Happ", "android") is None and time.monotonic() - t < 0.5
+    assert versions.latest("Happ", "android") is None and time.monotonic() - t < 0.5
     time.sleep(2.5)
-    assert V.latest("Happ", "android") == (9, 9, 9)
+    assert versions.latest("Happ", "android") == (9, 9, 9)
 
     # "<" inside <script> can't break out of it, whatever is in the data
     d = {"x": "<!-- <script> </script>"}
-    assert "<" not in P._json(d)
+    assert "<" not in page._json(d)
 
     now = dt.datetime(2026, 12, 1, 0, 30, tzinfo=dt.UTC)   # 03:30 MSK on the 1st
-    assert S.month_of(now) == (2026, 11)
+    assert text.month_of(now) == (2026, 11)
     print("subwrap http: all tests passed")
 
 

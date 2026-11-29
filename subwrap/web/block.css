@@ -1,0 +1,62 @@
+/* Block on the subscription page, after the first card. The page is a React (Mantine) app: the block takes
+   the class of its second card, these rules only add to it. */
+
+.animated-background {
+  display: none!important;
+}
+
+html, body {
+  background: #151922!important;
+}
+
+.fn-me {
+  padding: 22px 24px!important;
+}
+
+.fn-me .fn-nums {
+  display: flex;
+  gap: 32px;
+  flex-wrap: wrap;
+}
+
+.fn-me .fn-nums span {
+  display: block;
+  color: #9aa3b2;
+  font-size: 13px;
+}
+
+.fn-me .fn-nums b {
+  font-size: 22px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.fn-me .fn-hint {
+  margin-top: 14px;
+  padding: 11px 14px;
+  border-radius: 12px;
+  background: #2a2414;
+  color: #ffe2a0;
+  font-size: 15px;
+}
+
+.fn-me .fn-hint b {
+  color: #ffd77a;
+}
+
+.fn-me .fn-more {
+  display: inline-block;
+  align-self: flex-start;
+  width: auto;
+  margin-top: 16px;
+  padding: 10px 18px;
+  border-radius: 12px;
+  background: #2fb8c8;
+  color: #0d1e22;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.fn-me .fn-more:hover {
+  background: #5fe0ee;
+}

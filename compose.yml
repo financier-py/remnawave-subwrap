@@ -3,7 +3,8 @@ services:
   subwrap:
     image: python:3.12-alpine
     container_name: subwrap
-    command: python -u /app/subwrap.py
+    working_dir: /app
+    command: python -u -m subwrap
     restart: always
     read_only: true
     user: "65534:65534"
@@ -15,8 +16,8 @@ services:
       - ./token:/run/subwrap/token:ro
       # optional: alerts and the entrances block, see README
       # - /path/to/status:/run/subwrap/status:ro
-      # optional: your own logo.svg and favicon.svg
-      # - /path/to/static:/app/static:ro
+      # optional: your own logo, colors or page, see README
+      # - /path/to/theme:/run/subwrap/theme:ro
     environment:
       PANEL: remnawave:3000
       UPSTREAM: remnawave-subscription-page:3010
