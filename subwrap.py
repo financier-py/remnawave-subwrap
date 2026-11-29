@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 """subwrap: a proxy in front of the Remnawave subscription page that adds a personal `announce` line for each user.
 
-    client → reverse proxy (Caddy) → subwrap :8080 → remnawave-subscription-page:3010
-                                       └ the person behind the link → panel API (cached for a minute)
+    client -> Caddy -> subwrap :8080 -> remnawave-subscription-page:3010
+                          +-> panel API: who owns the link, their traffic (cached for a minute)
 
-The response body (server configs, the browser page) goes through byte for byte. subwrap only adds the
-`announce` header to responses that carry a subscription (`subscription-userinfo`), and only if the panel
-hasn't set its own announce. Put subwrap and the subscription page behind one reverse_proxy with
-`lb_policy first`: if subwrap is down, people get their subscription as before, just without the line.
+Subscription responses (the ones with `subscription-userinfo`) get an `announce` header unless the panel set
+its own; the body is passed through unchanged. The browser page of a subscription also gets a small stats block.
+With `lb_policy first` in Caddy the subscription still works if subwrap is down, just without the line.
 
-The line: «34 ГБ в ноябре · 1,2 ТБ за 214 дней». The month comes from the panel's daily stats, the days from the
-first connection (firstConnectedAt), the total from lifetimeUsedTrafficBytes. Units are binary, like Happ's own
-traffic bar. Everything is in panel units, that is with node consumption multipliers: the panel counts a user's
-traffic multiplied, but its daily stats come raw, per node, so subwrap multiplies them by the same coefficients.
+Example line: "34 ГБ в ноябре · 1,2 ТБ за 214 дней". The month is summed from the panel's daily stats, the days
+are counted from firstConnectedAt, the total is lifetimeUsedTrafficBytes. Sizes are binary, as in Happ. Daily
+stats from the panel are raw per node, while the user's counter includes node multipliers, so they are
+multiplied here the same way.
 """
 import base64
 import datetime as dt
@@ -27,15 +26,15 @@ import time
 import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import page  # noqa: E402
-import versions  # noqa: E402
+import page
+import versions
 
 UPSTREAM = os.environ.get("UPSTREAM", "remnawave-subscription-page:3010")
 PANEL = os.environ.get("PANEL", "remnawave:3000")
 TOKEN_FILE = os.environ.get("TOKEN_FILE", "/run/subwrap/token")
 LISTEN = int(os.environ.get("PORT", "8080"))
-# Dates are local: «first day», «this month», holidays. A fixed offset: Moscow has no daylight saving time,
-# and the slim Python images have no time zone database.
+# Local dates for "this month", day counts and holidays. A fixed offset because Moscow has no DST and
+# python:alpine has no tzdata.
 TZ = dt.timezone(dt.timedelta(hours=float(os.environ.get("TZ_OFFSET", "3"))))
 TZ_LABEL = os.environ.get("TZ_LABEL", "МСК")
 HOLIDAYS = os.environ.get("HOLIDAYS", "ru")            # ru | off
@@ -43,18 +42,18 @@ INCY_TIP = os.environ.get("INCY_TIP", "0") == "1"      # suggest Happ to INCY us
 STATUS_FILE = os.environ.get("STATUS_FILE", "/run/subwrap/status/status.json")
 PEOPLE_FILE = os.environ.get("PEOPLE_FILE", "/run/subwrap/status/people.json")
 STATIC_DIR = os.environ.get("STATIC_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "static"))
-OLD_DAYS = int(os.environ.get("OLD_DAYS", "14"))       # «давно не заходили»
+OLD_DAYS = int(os.environ.get("OLD_DAYS", "14"))       # device shown as "давно не заходили"
 CACHE_TTL = 60
-MAX_LEN = 200            # Happ shows no more than 200 characters of an announce
-# hop-by-hop headers are never forwarded (the body is read whole and sent with Content-Length)
+CACHE_MAX = 2000         # entries per cache; random links in /me/ must not eat the 64 MB of the container
+MAX_LEN = 200            # Happ cuts an announce at 200 characters
+MAX_BODY = 1 << 20       # request bodies are tiny (subscription clients send none)
+# not forwarded; bodies are read whole and sent with Content-Length
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
        "transfer-encoding", "upgrade", "content-length"}
 
 
-# ---------- text ----------
-
 def plural(n, one, few, many):
-    """1 день, 2 дня, 5 дней, 11 дней, 21 день, 111 дней."""
+    """1 день, 2 дня, 5 дней, 11 дней, 21 день"""
     if n % 10 == 1 and n % 100 != 11:
         return one
     if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
@@ -63,7 +62,7 @@ def plural(n, one, few, many):
 
 
 def size(b):
-    """Binary units, like Happ's traffic bar (1299·10⁹ bytes show there as «1209 GB»): 850 МБ, 4,5 ГБ, 1,2 ТБ."""
+    """850 МБ, 4,5 ГБ, 1,2 ТБ. Binary units, as in Happ's traffic bar."""
     gib, tib = b / 2**30, b / 2**40
     if tib >= 1:
         s = f"{tib:.1f}"
@@ -77,17 +76,17 @@ def size(b):
 
 
 def local_date(iso_or_dt):
-    t = dt.datetime.fromisoformat(iso_or_dt.replace("Z", "+00:00")) if isinstance(iso_or_dt, str) else iso_or_dt
+    t = dt.datetime.fromisoformat(iso_or_dt) if isinstance(iso_or_dt, str) else iso_or_dt
     return t.astimezone(TZ).date()
 
 
 def days_since(first_iso, now):
-    """The day of the first connection is day one: connected today — «за 1 день»."""
+    """Days since the first connection, that day being day 1."""
     return max((local_date(now) - local_date(first_iso)).days + 1, 1)
 
 
 def easter(y):
-    """Orthodox Easter (Julian computus + 13 days, right for 1900–2099)."""
+    """Orthodox Easter (Julian computus + 13 days, valid for 1900-2099)."""
     a, b, c = y % 4, y % 7, y % 19
     d = (19 * c + 15) % 30
     e = (2 * a + 4 * b - d + 34) % 7
@@ -103,7 +102,6 @@ FIXED = {(12, 31): "🎄 С наступающим Новым годом!", (1, 
 
 
 def holiday(d):
-    """A Russian holiday on this date, or None."""
     if HOLIDAYS != "ru":
         return None
     if (d.month, d.day) in FIXED:
@@ -126,7 +124,7 @@ MONTH_OF = ["января", "февраля", "марта", "апреля", "м�
 
 
 def month_of(now):
-    """The month to show: the current one; on the 1st, while the new month is almost empty, the previous one."""
+    """(year, month) to show; on the 1st it's still the previous month, the new one is empty."""
     d = local_date(now)
     if d.day == 1:
         d = d - dt.timedelta(days=1)
@@ -134,7 +132,7 @@ def month_of(now):
 
 
 def personal(user, today_bytes, now):
-    """A personal congratulation: anniversary of the first connection, a round day, a new terabyte in total."""
+    """Anniversary of the first connection, every 100th day, or a new terabyte today."""
     t = user["userTraffic"]
     first, d = local_date(t["firstConnectedAt"]), local_date(now)
     years = d.year - first.year
@@ -145,22 +143,22 @@ def personal(user, today_bytes, now):
     if n % 100 == 0:
         return f"🎉 Сегодня {n}-й день"
     life = t.get("lifetimeUsedTrafficBytes") or 0
-    if today_bytes and life // 2**40 > (life - today_bytes) // 2**40:
-        return f"🎉 Сегодня {life // 2**40} ТБ за всё время"
+    tb = life // 2**40
+    if today_bytes and tb >= 1 and tb > max(life - today_bytes, 0) // 2**40:
+        return f"🎉 Сегодня {tb} ТБ за всё время"
     return None
 
 
-# ---------- app versions ----------
-# The version comes from the User-Agent of this very request, so the hint lands on the device that is behind.
-APPS = [(re.compile(r"^happ/(\d+)\.(\d+)(?:\.(\d+))?/(\w+)", re.I), "Happ"),
-        (re.compile(r"^incy/(\d+)\.(\d+)(?:\.(\d+))?/(\w+)", re.I), "INCY"),
-        (re.compile(r"^koala-clash/(\d+)\.(\d+)(?:\.(\d+))?()", re.I), "Koala"),
-        # «FlClashX/v0.5.8 core/v1.19.34 Platform/android»; old builds called themselves «FlClash X»
-        (re.compile(r"^flclash ?x/v?(\d+)\.(\d+)(?:\.(\d+))?.*?platform/(\w+)", re.I), "FlClashX")]
+# The hint goes by the User-Agent of the current request, so only the outdated device sees it.
+APPS = [(re.compile(r"^happ/(\d+)\.(\d+)(?:\.(\d+))?/(\w+)", re.IGNORECASE), "Happ"),
+        (re.compile(r"^incy/(\d+)\.(\d+)(?:\.(\d+))?/(\w+)", re.IGNORECASE), "INCY"),
+        (re.compile(r"^koala-clash/(\d+)\.(\d+)(?:\.(\d+))?()", re.IGNORECASE), "Koala"),
+        # "FlClashX/v0.5.8 core/v1.19.34 Platform/android", older builds say "FlClash X"
+        (re.compile(r"^flclash ?x/v?(\d+)\.(\d+)(?:\.(\d+))?.*?platform/(\w+)", re.IGNORECASE), "FlClashX")]
 
 
 def parse_ua(ua):
-    """→ (app, platform, (major, minor, patch)) or None."""
+    """(app, platform, (major, minor, patch)) or None"""
     for rx, name in APPS:
         m = rx.match(ua or "")
         if m:
@@ -169,7 +167,7 @@ def parse_ua(ua):
 
 
 def outdated(p, latest=None):
-    """Behind the latest release by at least a minor version; bug-fix releases don't count."""
+    """At least one minor version behind; patch releases don't count."""
     if not p:
         return False
     ref = (latest or versions.latest)(p[0], p[1], log)
@@ -177,7 +175,7 @@ def outdated(p, latest=None):
 
 
 def hint(username, ua, stale, latest=None):
-    """One hint or None, in order: old server list → old app → INCY instead of Happ."""
+    """At most one hint: refresh the subscription, then update the app, then try Happ instead of INCY."""
     if username in stale:
         return "🔄 Обнови подписку"
     p = parse_ua(ua)
@@ -189,10 +187,10 @@ def hint(username, ua, stale, latest=None):
 
 
 def announce(user, now, daily=None, alerts=(), tip=None):
-    """The announce text: alerts, «34 ГБ в ноябре · 1,2 ТБ за 214 дней», hint, congratulation, holiday; None if empty.
+    """Alerts, traffic line, hint, congratulation and holiday, one per line; None if there is nothing.
 
-    daily — traffic by day {"YYYY-MM-DD": bytes} (panel days, UTC), already multiplied, see by_day. The month is
-    summed from it rather than taken from the traffic bar, so it is a calendar month whatever the reset strategy."""
+    daily is {"YYYY-MM-DD": bytes} from by_day. The month is summed from it, not taken from the traffic
+    counter, so it's a calendar month whatever reset strategy the user has."""
     t = user.get("userTraffic") or {}
     daily = daily or {}
     lines = list(alerts)
@@ -203,91 +201,131 @@ def announce(user, now, daily=None, alerts=(), tip=None):
         life = f"{size(t.get('lifetimeUsedTrafficBytes') or 0)} за {n} {plural(n, 'день', 'дня', 'дней')}"
         lines.append(f"{size(mb)} в {MONTH_IN[m - 1]} · {life}" if mb else life)
         lines.append(tip)
-        lines.append(personal(user, daily.get(now.astimezone(dt.timezone.utc).strftime("%Y-%m-%d"), 0), now))
+        lines.append(personal(user, daily.get(now.astimezone(dt.UTC).strftime("%Y-%m-%d"), 0), now))
     lines.append(holiday(local_date(now)))
     lines = [x for x in lines if x]
     return "\n".join(lines) if lines else None
 
 
 def encode(text):
-    """Like the panel does: Happ understands «base64:…» (Cyrillic in a raw header breaks)."""
+    """Same as the panel: Happ reads "base64:..." and Cyrillic in a raw header gets mangled."""
     return "base64:" + base64.b64encode(text.encode()).decode()
 
-
-# ---------- panel ----------
 
 _cache, _lock = {}, threading.Lock()
 
 
+def cached(cache, key):
+    with _lock:
+        hit = cache.get(key)
+    return hit[1] if hit and time.monotonic() - hit[0] < CACHE_TTL else None
+
+
+def remember(cache, key, value):
+    with _lock:
+        if len(cache) >= CACHE_MAX:
+            now = time.monotonic()
+            for k in [k for k, (at, _) in cache.items() if now - at >= CACHE_TTL]:
+                del cache[k]
+            if len(cache) >= CACHE_MAX:
+                cache.clear()
+        cache[key] = (time.monotonic(), value)
+
+
 def _token():
-    return open(TOKEN_FILE).read().strip()
+    with open(TOKEN_FILE) as f:
+        return f.read().strip()
 
 
 def _get(path):
+    """The panel's "response" field, or None on any HTTP error."""
     c = http.client.HTTPConnection(PANEL, timeout=5)
-    # over plain http the panel only talks to requests that come «from a reverse proxy»
-    c.request("GET", "/api" + path, headers={
-        "Authorization": "Bearer " + _token(), "X-Forwarded-For": "127.0.0.1", "X-Forwarded-Proto": "https"})
-    r = c.getresponse()
-    body = r.read()
+    try:
+        # over plain http the panel only accepts requests that look like they came through a reverse proxy
+        c.request("GET", "/api" + path, headers={
+            "Authorization": "Bearer " + _token(), "X-Forwarded-For": "127.0.0.1", "X-Forwarded-Proto": "https"})
+        r = c.getresponse()
+        body = r.read()
+    finally:
+        c.close()
     if r.status != 200:
-        log(f"panel {path.split('?')[0]}: HTTP {r.status}")
+        # paths end with a subscription link or a user uuid, keep those out of the logs
+        where = path.split("?")[0]
+        if where.count("/") > 1:
+            where = where.rsplit("/", 1)[0] + "/*"
+        if r.status != 404:
+            log(f"panel {where}: HTTP {r.status}")
         return None
     return json.loads(body).get("response")
 
 
+def stats_start(now):
+    """First day of the stats we ask for: five months back, for the months table on the personal page."""
+    d = now.astimezone(TZ).date().replace(day=1)
+    for _ in range(5):
+        d = (d - dt.timedelta(days=1)).replace(day=1)
+    return d
+
+
 def panel_user(short):
-    """(user, multiplied traffic by day since the 1st of last month) by short link; cached for a minute,
-    failures included."""
-    with _lock:
-        hit = _cache.get(short)
-        if hit and time.monotonic() - hit[0] < CACHE_TTL:
-            return hit[1]
+    """(user, multiplied traffic by day) for a subscription link, or (None, {}). Cached for a minute,
+    misses and errors included."""
+    hit = cached(_cache, short)
+    if hit:
+        return hit
     res = (None, {})
     try:
         user = _get("/users/by-short-uuid/" + urllib.parse.quote(short, safe=""))
         daily = {}
         if user:
-            try:   # from the 1st of last month: the month line, «a new terabyte today», last month's total on the 1st
-                now = dt.datetime.now(dt.timezone.utc)
-                frm = (now.replace(day=1) - dt.timedelta(days=1)).replace(day=1).strftime("%Y-%m-%d")
-                st = _get(f"/bandwidth-stats/users/{user['uuid']}?start={frm}&end={now:%Y-%m-%d}") or {}
+            try:
+                now = dt.datetime.now(dt.UTC)
+                st = _get(f"/bandwidth-stats/users/{user['uuid']}?start={stats_start(now)}&end={now:%Y-%m-%d}") or {}
                 daily = by_day(st, multipliers())
             except Exception as e:  # noqa: BLE001
                 log(f"stats {type(e).__name__}: {e}")
         res = (user, daily)
-    except Exception as e:  # noqa: BLE001 — any trouble with the panel means just no line
+    except Exception as e:  # noqa: BLE001
         log(f"panel {type(e).__name__}: {e}")
-    with _lock:
-        _cache[short] = (time.monotonic(), res)
+    remember(_cache, short, res)
     return res
 
 
 def _every(seconds, fetch, default):
-    """A value refreshed at most once per `seconds`; a failed refresh keeps the old value."""
-    box = [0.0, default]
+    """fetch() at most once per `seconds`. If it fails, keep the old value and try again in a minute."""
+    box, lock = [0.0, default], threading.Lock()
 
     def get():
-        if time.monotonic() - box[0] > seconds:
-            try:
-                box[1] = fetch()
-            except Exception as e:  # noqa: BLE001
-                log(f"{fetch.__name__} {type(e).__name__}: {e}")
-            box[0] = time.monotonic()
-        return box[1]
+        with lock:
+            if time.monotonic() - box[0] > seconds:
+                try:
+                    box[1] = fetch()
+                    box[0] = time.monotonic()
+                except Exception as e:  # noqa: BLE001
+                    log(f"{fetch.__name__} {type(e).__name__}: {e}")
+                    box[0] = time.monotonic() - seconds + 60
+            return box[1]
     return get
 
 
+def _answer(path):
+    r = _get(path)
+    if r is None:
+        raise RuntimeError(f"no answer for {path}")
+    return r
+
+
 def _multipliers():
-    return {n["uuid"]: n.get("consumptionMultiplier") or 1 for n in _get("/nodes") or []}
+    return {n["uuid"]: 1 if n.get("consumptionMultiplier") is None else n["consumptionMultiplier"]
+            for n in _answer("/nodes")}
 
 
 def _settings():
-    return _get("/subscription-settings") or {}
+    return _answer("/subscription-settings")
 
 
-multipliers = _every(600, _multipliers, {})   # {node uuid: user consumption multiplier}, set on the node's card
-settings = _every(600, _settings, {})         # subscription title and the default device limit
+multipliers = _every(600, _multipliers, {})   # {node uuid: consumption multiplier}
+settings = _every(600, _settings, {})         # profile title and the default device limit
 
 
 def title():
@@ -295,7 +333,7 @@ def title():
 
 
 def device_limit(user):
-    """The user's own device limit, else the panel's default if HWID limits are on; None if there is no limit."""
+    """The user's limit, else the panel default if HWID limits are on, else None."""
     if user.get("hwidDeviceLimit"):
         return user["hwidDeviceLimit"]
     hw = settings().get("hwidSettings") or {}
@@ -303,8 +341,7 @@ def device_limit(user):
 
 
 def by_day(st, mult):
-    """bandwidth-stats → {day: bytes, multiplied}. The panel returns raw bytes per node (series) while it keeps
-    the user's counter multiplied; multiply the same way. An unknown (deleted) node counts with 1."""
+    """bandwidth-stats -> {day: bytes} with node multipliers applied. A deleted node counts as 1."""
     cats = st.get("categories") or []
     if not st.get("series"):
         return dict(zip(cats, st.get("sparklineData") or []))
@@ -317,34 +354,40 @@ def by_day(st, mult):
 
 
 def status(now):
-    """Optional status.json: {"updated": iso, "alerts": [str], "refresh_subscription": [username]}. A file older than
-    20 minutes is ignored: whatever writes it has stopped, so say nothing rather than something stale."""
+    """Optional status.json: {"updated": iso, "alerts": [str], "refresh_subscription": [username]}.
+    Ignored if older than 20 minutes, so a dead writer doesn't leave stale alerts up."""
     try:
-        s = json.load(open(STATUS_FILE))
-        if now - dt.datetime.fromisoformat(s["updated"]) > dt.timedelta(minutes=20):
+        with open(STATUS_FILE) as f:
+            s = json.load(f)
+        updated = dt.datetime.fromisoformat(s["updated"])
+        if updated.tzinfo is None:
+            updated = updated.replace(tzinfo=TZ)
+        if now - updated > dt.timedelta(minutes=20):
             return [], set()
-        return [a for a in s.get("alerts", []) if isinstance(a, str)][:3], set(s.get("refresh_subscription") or [])
-    except (OSError, ValueError, KeyError):
+        return [a for a in s.get("alerts") or [] if isinstance(a, str)][:3], set(s.get("refresh_subscription") or [])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return [], set()
 
 
 def entrances(username):
-    """Optional people.json: {"days": [labels], "people": {username: {row label: [cell per day]}}}."""
+    """Optional people.json: {"days": [labels], "people": {username: {row label: cells}}, "title", "note"}."""
     try:
-        s = json.load(open(PEOPLE_FILE))
+        with open(PEOPLE_FILE) as f:
+            s = json.load(f)
         rows = s["people"].get(username)
-        return {"days": s["days"], "rows": rows} if rows else None
-    except (OSError, ValueError, KeyError):
+        if not rows:
+            return None
+        return {"days": s["days"], "rows": rows, "title": s.get("title"), "note": s.get("note")}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
 
 
-# ---------- personal page and the block on the subscription page ----------
 
 SHORT_RX = r"[A-Za-z0-9_-]{6,64}"
 
 
 def app_of(ua):
-    """App name with version from a device's User-Agent."""
+    """"Happ 4.11.2" from a device's User-Agent."""
     p = parse_ua(ua)
     if p:
         return f"{p[0]} {'.'.join(map(str, p[2]))}"
@@ -356,7 +399,9 @@ def app_of(ua):
 
 
 def ago(iso, now):
-    """(«сегодня» / «вчера» / «3 дня назад», days)."""
+    """("сегодня" / "вчера" / "3 дня назад", days)"""
+    if not iso:
+        return "", 0
     d = (local_date(now) - local_date(iso)).days
     return ("сегодня" if d <= 0 else "вчера" if d == 1 else f"{d} {plural(d, 'день', 'дня', 'дней')} назад"), d
 
@@ -371,28 +416,25 @@ _me = {}
 
 
 def me_data(short, now):
-    """Everything for the personal page and the block; cached for a minute. None — not our link."""
-    hit = _me.get(short)
-    if hit and time.monotonic() - hit[0] < CACHE_TTL:
-        return hit[1]
-    user, _ = panel_user(short)
+    """Data for the personal page and the block, cached for a minute; None if the link isn't ours."""
+    hit = cached(_me, short)
+    if hit:
+        return hit
+    user, byday = panel_user(short)
     if not user:
         return None
     t = user.get("userTraffic") or {}
     loc = now.astimezone(TZ)
-    y, m = loc.year, loc.month
-    first = dt.date(y, m, 1)
-    for _ in range(5):
-        first = (first - dt.timedelta(days=1)).replace(day=1)
-    st = _get(f"/bandwidth-stats/users/{user['uuid']}?start={first}&end={loc:%Y-%m-%d}") or {}
-    byday = by_day(st, multipliers())
+    y, m = month_of(now)   # same month as in the app line
+    first = stats_start(now)
     ndays = ((dt.date(y + m // 12, m % 12 + 1, 1)) - dt.timedelta(days=1)).day
-    daily = [round(byday.get(f"{y}-{m:02d}-{d:02d}", 0) / 2**30, 4) if d <= loc.day else None for d in range(1, ndays + 1)]
+    last = loc.day if (y, m) == (loc.year, loc.month) else ndays
+    daily = [round(byday.get(f"{y}-{m:02d}-{d:02d}", 0) / 2**30, 4) if d <= last else None for d in range(1, ndays + 1)]
     months, cur = [], first
     while cur <= loc.date():
         months.append([MONTH_NOM[cur.month - 1], round(sum(v for k, v in byday.items() if k.startswith(f"{cur:%Y-%m}-")) / 2**30, 4)])
         cur = (cur + dt.timedelta(days=32)).replace(day=1)
-    while len(months) > 1 and not months[0][1]:      # months before the first connection are not shown
+    while len(months) > 1 and not months[0][1]:      # skip months before the first connection
         months.pop(0)
     mb = sum(v for k, v in byday.items() if k.startswith(f"{y}-{m:02d}-"))
     _, stale = status(now)
@@ -415,7 +457,7 @@ def me_data(short, now):
          "life": size(t.get("lifetimeUsedTrafficBytes") or 0), "days": f"{n} {plural(n, 'день', 'дня', 'дней')}",
          "daily": daily, "months": months, "devices": devs, "limit": device_limit(user),
          "ent": entrances(user.get("username")), "setup": "/" + short, "me": "/me/" + short}
-    _me[short] = (time.monotonic(), d)
+    remember(_me, short, d)
     return d
 
 
@@ -423,25 +465,26 @@ def block_data(d):
     return {k: d[k] for k in ("month_in", "month", "life", "limit", "hint", "me")} | {"devices": len(d["devices"])}
 
 
-# ---------- proxy ----------
 
 def short_uuid(path):
-    """/<shortUuid>[/json|/mihomo…][?…] → shortUuid."""
+    """/<shortUuid>[/json|/mihomo...][?...] -> shortUuid"""
     seg = urllib.parse.urlsplit(path).path.strip("/").split("/")
     return seg[0] if seg and seg[0] else None
 
 
 def rewrite(headers, path, now=None, ua="", latest=None):
-    """Response headers as (name, value) pairs → new list. A pure function, covered by the tests."""
+    """Upstream response headers -> headers with our announce added."""
     names = {k.lower() for k, _ in headers}
-    # an announce from the panel wins: with happAnnounce set or «device limit reached» it is the panel's message
+    # the panel's own announce (happAnnounce, device limit reached) wins
     if "subscription-userinfo" not in names or "announce" in names:
         return headers
     short = short_uuid(path)
-    user, daily = panel_user(short) if short else (None, {})
-    if not user:                          # not our link or the panel is silent: the response as is
+    if not short or not re.fullmatch(SHORT_RX, short):
         return headers
-    now = now or dt.datetime.now(dt.timezone.utc)
+    user, daily = panel_user(short)
+    if not user:
+        return headers
+    now = now or dt.datetime.now(dt.UTC)
     alerts, stale = status(now)
     text = announce(user, now, daily, alerts, hint(user.get("username"), ua, stale, latest))
     return headers + [("announce", encode(text[:MAX_LEN]))] if text else headers
@@ -451,13 +494,19 @@ def log(msg):
     print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, file=sys.stderr, flush=True)
 
 
+PRIVATE = [("Cache-Control", "no-store"), ("X-Robots-Tag", "noindex, nofollow"), ("Referrer-Policy", "no-referrer")]
+BODY_TAG = re.compile(rb"<body[^>]*>", re.IGNORECASE)
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def _send(self, status, body, ctype, cache="no-store"):
         self.send_response_only(status)
-        for k, v in (("Content-Type", ctype), ("Cache-Control", cache), ("X-Robots-Tag", "noindex, nofollow"),
-                     ("Referrer-Policy", "no-referrer"), ("Content-Length", str(len(body)))):
+        headers = [("Content-Type", ctype), ("Cache-Control", cache), *PRIVATE[1:],
+                   ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"),
+                   ("Content-Length", str(len(body)))]
+        for k, v in headers:
             self.send_header(k, v)
         self.end_headers()
         if self.command != "HEAD":
@@ -465,7 +514,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _me(self, short):
         try:
-            d = me_data(short, dt.datetime.now(dt.timezone.utc))
+            d = me_data(short, dt.datetime.now(dt.UTC))
         except Exception as e:  # noqa: BLE001
             log(f"me {type(e).__name__}: {e}")
             d = None
@@ -479,7 +528,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         static = {"/logo.svg": "logo.svg", "/favicon.svg": "favicon.svg", "/assets/favicon.svg": "favicon.svg"}
         if path in static:
             try:
-                body = open(os.path.join(STATIC_DIR, static[path]), "rb").read()
+                with open(os.path.join(STATIC_DIR, static[path]), "rb") as f:
+                    body = f.read()
                 self._send(200, body, "image/svg+xml", "public, max-age=86400")
                 return
             except OSError:
@@ -490,48 +540,66 @@ class Handler(http.server.BaseHTTPRequestHandler):
         else:
             self._proxy()
 
+    def _refuse(self, status):
+        self.close_connection = True
+        self.send_error(status)
+
     def _proxy(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(n) if n else None
+        if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+            self._refuse(501)   # we don't read chunked bodies, and the next request would come out garbled
+            return
+        n = self.headers.get("Content-Length") or "0"
+        if not n.isdigit() or int(n) > MAX_BODY:
+            self._refuse(400 if not n.isdigit() else 413)
+            return
+        body = self.rfile.read(int(n)) if int(n) else None
         fwd = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
-        # the subscription page in a browser: ask for it uncompressed to insert the block (~110 KB, fine)
+        # a browser opening the subscription page: get it uncompressed to put the block in (~110 KB)
         sm = re.fullmatch(rf"/({SHORT_RX})/?", urllib.parse.urlsplit(self.path).path)
         inject = self.command == "GET" and sm and "text/html" in self.headers.get("Accept", "")
         if inject:
             fwd = {k: v for k, v in fwd.items() if k.lower() != "accept-encoding"}
+        c = http.client.HTTPConnection(UPSTREAM, timeout=60)
         try:
-            c = http.client.HTTPConnection(UPSTREAM, timeout=60)
             c.request(self.command, self.path, body=body, headers=fwd)
             r = c.getresponse()
             data = r.read()
         except Exception as e:  # noqa: BLE001
             log(f"upstream {type(e).__name__}: {e}")
-            self.send_error(502)
+            self._refuse(502)
             return
+        finally:
+            c.close()
         out = [(k, v) for k, v in r.getheaders() if k.lower() not in HOP]
         try:
             out = rewrite(out, self.path, ua=self.headers.get("User-Agent", ""))
-        except Exception as e:  # noqa: BLE001 — the line failed: the response as is
+        except Exception as e:  # noqa: BLE001
             log(f"rewrite {type(e).__name__}: {e}")
         hd = {k.lower(): v for k, v in out}
-        if inject and r.status == 200 and "text/html" in hd.get("content-type", "") and not hd.get("content-encoding") \
-                and b"<body>" in data:
+        tag = BODY_TAG.search(data) if inject and r.status == 200 else None
+        if tag and "text/html" in hd.get("content-type", "") and not hd.get("content-encoding"):
             try:
-                d = me_data(sm.group(1), dt.datetime.now(dt.timezone.utc))
+                d = me_data(sm.group(1), dt.datetime.now(dt.UTC))
                 if d:
-                    data = data.replace(b"<body>", b"<body>" + page.block(block_data(d)).encode(), 1)
-                    out = [(k, v) for k, v in out if k.lower() != "etag"]
-            except Exception as e:  # noqa: BLE001 — no block: the page as is
+                    data = data[:tag.end()] + page.block(block_data(d)).encode() + data[tag.end():]
+                    # the page now has this person's numbers in it
+                    drop = {"etag", "last-modified"} | {k.lower() for k, _ in PRIVATE}
+                    out = [(k, v) for k, v in out if k.lower() not in drop] + PRIVATE
+            except Exception as e:  # noqa: BLE001
                 log(f"block {type(e).__name__}: {e}")
+        length = str(len(data))
+        if self.command == "HEAD":   # no body, keep the length upstream would have sent
+            length = r.getheader("Content-Length") or "0"
         self.send_response_only(r.status, r.reason)
         for k, v in out:
             self.send_header(k, v)
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", length)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(data)
 
-    do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = _proxy
+    do_HEAD = do_GET
+    do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = _proxy
 
     def log_message(self, fmt, *args):
         pass
@@ -540,7 +608,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 def main():
     srv = http.server.ThreadingHTTPServer(("0.0.0.0", LISTEN), Handler)
     srv.daemon_threads = True
-    log(f"subwrap :{LISTEN} → {UPSTREAM}")
+    try:
+        _token()
+    except OSError as e:
+        log(f"can't read the panel token ({e}); the container runs as uid 65534, see README")
+    log(f"subwrap :{LISTEN} -> {UPSTREAM}")
     srv.serve_forever()
 
 

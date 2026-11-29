@@ -1,7 +1,6 @@
-"""HTML of the personal page /me/<link> and of the block added to the subscription page.
+"""HTML for the personal page /me/<link> and for the block on the subscription page.
 
-subwrap.py collects the data; here is only markup. Everything that comes from the panel (name, device models)
-goes in as JSON and is shown through textContent, never as HTML.
+Data from the panel (names, device models) is passed as JSON and set with textContent, never as HTML.
 """
 import html
 import json
@@ -86,7 +85,8 @@ BODY = """<main>
 JS = r"""
 const el = (t, cls, txt) => { const e = document.createElement(t); if (cls) e.className = cls; if (txt != null) e.textContent = txt; return e; };
 const $ = id => document.getElementById(id);
-const gb = v => v < 1 ? Math.max(Math.round(v * 1024), v > 0 ? 1 : 0) + " МБ" : (v >= 10 ? Math.round(v) : v.toFixed(1).replace(".", ",").replace(",0", "")) + " ГБ";
+const num = v => v >= 10 ? Math.round(v) : v.toFixed(1).replace(".", ",").replace(",0", "");
+const gb = v => v < 1 ? Math.max(Math.round(v * 1024), v > 0 ? 1 : 0) + " МБ" : v >= 1024 ? num(v / 1024) + " ТБ" : num(v) + " ГБ";
 $("home").href = D.setup; $("back").href = D.setup; $("setup").href = D.setup;
 $("brand").textContent = D.title; $("name").textContent = D.name; $("meta").textContent = D.meta;
 if (D.hint) { $("hint").hidden = false; $("hint-b").textContent = D.hint[0]; $("hint-t").textContent = D.hint[1]; }
@@ -121,21 +121,21 @@ if (!D.ent) { $("ent-sec").hidden = true; } else {
 
 
 def _json(d):
-    return json.dumps(d, ensure_ascii=False).replace("</", "<\\/")
+    # inside <script>: escaping every "<" also covers "</script>" and "<!--"
+    return json.dumps(d, ensure_ascii=False).replace("<", "\\u003c")
 
 
 def page(d):
-    """d — the dict from subwrap.me_data."""
+    """d is what subwrap.me_data returns."""
     return ('<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
             '<meta name="robots" content="noindex,nofollow"><title>' + html.escape(d["title"]) + '</title><link rel="icon" type="image/svg+xml" href="/favicon.svg">' + FONTS +
             f"<style>{CSS}</style></head><body>{BODY}<script>const D = {_json(d)};{JS}</script></body></html>")
 
 
-# ---------- the block on the subscription page ----------
-# The subscription page is React (Mantine). A script puts the block between the first card (name and expiry) and
-# the second («Установка»), with that card's class so it looks native. No cards within 30 s — no block.
+# The subscription page is a React (Mantine) app. The script puts the block after the first card (name and
+# expiry) and gives it the class of the second one so it matches. If the cards don't show up in 30 s, no block.
 BLOCK_CSS = """
-.animated-background{display:none!important} html,body{background:#151922!important}   /* the animated grid behind the page distracts */
+.animated-background{display:none!important} html,body{background:#151922!important}
 .fn-me{padding:22px 24px!important}
 .fn-me .fn-nums{display:flex;gap:32px;flex-wrap:wrap}
 .fn-me .fn-nums span{display:block;color:#9aa3b2;font-size:13px}
@@ -162,7 +162,7 @@ BLOCK_JS = r"""
   let tries = 0;
   const t = setInterval(() => {
     const cards = document.querySelectorAll("#root .mantine-Card-root");
-    // React may redraw the column: for the first 30 s put the block back if it disappears
+    // React can re-render the column, so keep putting the block back for 30 s
     if (cards.length >= 2 && !document.querySelector(".fn-me")) cards[0].after(build(cards[1].className));
     if (++tries > 120) clearInterval(t);
   }, 250);

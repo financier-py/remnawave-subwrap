@@ -1,10 +1,10 @@
-"""Latest app versions from where the apps are published: the App Store, GitHub releases, a release manifest.
+"""Latest app versions from the App Store, GitHub releases and INCY's release manifest.
 
-A version counts only after it has been out for GRACE_DAYS: stores roll updates out gradually, and nobody
-should be told to update before the update can reach them. Everything is cached for CACHE_HOURS; a source that
-fails keeps its last good answer.
+A version counts only after GRACE_DAYS, since stores roll updates out gradually. Lookups run in a background
+thread and are cached for CACHE_HOURS, so a slow GitHub never delays a subscription. A failed lookup keeps the
+previous answer and is retried after RETRY_MINUTES.
 
-To add an app: put a row in SOURCES and a pattern in subwrap.APPS.
+To add an app, add a row to SOURCES and a pattern to subwrap.APPS.
 """
 import datetime as dt
 import json
@@ -15,6 +15,7 @@ import urllib.request
 
 GRACE_DAYS = int(os.environ.get("VERSION_GRACE_DAYS", "3"))
 CACHE_HOURS = 6
+RETRY_MINUTES = 10
 UA = "remnawave-subwrap"
 
 # (app, platform as in User-Agent) -> how to find the latest version
@@ -38,7 +39,7 @@ SOURCES = {
 
 
 def parse(v):
-    """'4.11.2' or 'v4.11.2' -> (4, 11, 2); None if it isn't a version."""
+    """'4.11.2' or 'v4.11.2' -> (4, 11, 2), None if it isn't a version"""
     try:
         parts = [int(x) for x in v.lstrip("vV").split("-")[0].split(".")[:3]]
     except ValueError:
@@ -53,11 +54,11 @@ def _get(url):
 
 
 def _when(iso):
-    return dt.datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    return dt.datetime.fromisoformat(iso)
 
 
 def appstore(app_id, now):
-    """The current App Store version, if it has been out long enough. The store keeps only the current one."""
+    """The App Store only shows the current version."""
     r = (_get(f"https://itunes.apple.com/lookup?id={app_id}&country=us").get("results") or [{}])[0]
     if r.get("version") and now - _when(r["currentVersionReleaseDate"]) >= dt.timedelta(days=GRACE_DAYS):
         return parse(r["version"])
@@ -65,7 +66,7 @@ def appstore(app_id, now):
 
 
 def github(repo, now):
-    """The newest release (not a pre-release, not a draft) published at least GRACE_DAYS ago."""
+    """Newest release that isn't a draft or a pre-release and is at least GRACE_DAYS old."""
     for rel in _get(f"https://api.github.com/repos/{repo}/releases?per_page=20"):
         if rel.get("draft") or rel.get("prerelease") or not rel.get("published_at"):
             continue
@@ -75,8 +76,8 @@ def github(repo, now):
 
 
 def manifest(repo, key, now):
-    """INCY lists its versions in RELEASE.json. The file changes often (download links), so the version is read
-    from the newest commit to it that is at least GRACE_DAYS old."""
+    """INCY keeps versions in RELEASE.json, which also changes for other reasons (download links), so read it
+    at the newest commit that is at least GRACE_DAYS old."""
     for commit in _get(f"https://api.github.com/repos/{repo}/commits?path=RELEASE.json&per_page=20"):
         if now - _when(commit["commit"]["committer"]["date"]) >= dt.timedelta(days=GRACE_DAYS):
             raw = _get(f"https://raw.githubusercontent.com/{repo}/{commit['sha']}/RELEASE.json")
@@ -89,23 +90,37 @@ def fetch(source, now):
     return {"appstore": appstore, "github": github, "manifest": manifest}[kind](*args, now)
 
 
-_cache, _lock = {}, threading.Lock()   # source -> (checked at, version or None)
+_cache, _lock, _busy = {}, threading.Lock(), set()   # source -> (good until, version or None)
 
 
-def latest(app, platform, log=print, now=None):
-    """Latest version of an app on a platform, or None if unknown. Network errors keep the previous answer."""
+def _refresh(source, log, now):
+    try:
+        version, ttl = fetch(source, now or dt.datetime.now(dt.UTC)), CACHE_HOURS * 3600
+    except Exception as e:  # noqa: BLE001
+        log(f"versions {source[1]}: {type(e).__name__}: {e}")
+        version, ttl = None, RETRY_MINUTES * 60
+    with _lock:
+        if version is None and source in _cache:
+            version = _cache[source][1]
+        _cache[source] = (time.monotonic() + ttl, version)
+        _busy.discard(source)
+
+
+def latest(app, platform, log=print, now=None, wait=False):
+    """Latest known version, or None. Never waits for the network unless wait=True: a missing or old entry
+    starts a lookup in the background and the caller gets what is cached now."""
     source = SOURCES.get((app, platform))
     if not source:
         return None
     with _lock:
         hit = _cache.get(source)
-    if hit and time.monotonic() - hit[0] < CACHE_HOURS * 3600:
-        return hit[1]
-    try:
-        version = fetch(source, now or dt.datetime.now(dt.timezone.utc))
-    except Exception as e:  # noqa: BLE001 — a dead source must not break the subscription
-        log(f"versions {source[1]}: {type(e).__name__}: {e}")
-        version = hit[1] if hit else None
-    with _lock:
-        _cache[source] = (time.monotonic(), version)
-    return version
+        stale = not hit or time.monotonic() > hit[0]
+        start = stale and source not in _busy
+        if start:
+            _busy.add(source)
+    if start:
+        if wait:
+            _refresh(source, log, now)
+            return _cache[source][1]
+        threading.Thread(target=_refresh, args=(source, log, now), daemon=True).start()
+    return hit[1] if hit else None
